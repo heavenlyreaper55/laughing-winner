@@ -1,0 +1,464 @@
+name: Build Lock Studio APK
+# Single-file bootstrap: this workflow writes the whole Android project, builds it, and publishes the APK to Releases.
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write project files
+        run: |
+          set -e
+          cat > README.md <<'EOF_0'
+          # Lock Studio
+          iOS-style customizable live wallpaper for Android (clock font/color/size/position, date line, photo + blur, gradients, parallax).
+          Push to GitHub -> Actions builds the APK -> download from the Releases page.
+          EOF_0
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_1'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.lockstudio"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.lockstudio"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                      signingConfig = signingConfigs.getByName("debug")
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+              lint {
+                  checkReleaseBuilds = false
+                  abortOnError = false
+              }
+          }
+          EOF_1
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_2'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-feature
+                  android:name="android.software.live_wallpaper"
+                  android:required="true" />
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@drawable/ic_launcher"
+                  android:label="Lock Studio"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".WallService"
+                      android:exported="true"
+                      android:label="Lock Studio"
+                      android:permission="android.permission.BIND_WALLPAPER">
+                      <intent-filter>
+                          <action android:name="android.service.wallpaper.WallpaperService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.service.wallpaper"
+                          android:resource="@xml/wallpaper" />
+                  </service>
+              </application>
+          </manifest>
+          EOF_2
+          mkdir -p app/src/main/java/com/example/lockstudio
+          cat > app/src/main/java/com/example/lockstudio/MainActivity.kt <<'EOF_3'
+          package com.example.lockstudio
+
+          import android.app.Activity
+          import android.app.WallpaperManager
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.Intent
+          import android.content.SharedPreferences
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.Canvas
+          import android.graphics.Matrix
+          import android.graphics.Outline
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.media.ExifInterface
+          import android.net.Uri
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.ViewOutlineProvider
+          import android.widget.Button
+          import android.widget.HorizontalScrollView
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.SeekBar
+          import android.widget.Switch
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.io.File
+          import java.io.FileOutputStream
+          import kotlin.concurrent.thread
+
+          class MainActivity : Activity() {
+              private lateinit var prefs: SharedPreferences
+              private lateinit var s: Settings
+              private lateinit var preview: PreviewView
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+              private val white = 0xFFFFFFFF.toInt()
+              private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+              private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  prefs = getSharedPreferences(Settings.FILE, Context.MODE_PRIVATE)
+                  s = Settings.load(prefs)
+                  buildUi()
+              }
+
+              private fun commit() {
+                  s.save(prefs)
+                  preview.reloadBg()
+                  preview.invalidate()
+              }
+
+              private fun buildUi() {
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(0xFF0E0E12.toInt())
+                      setPadding(0, dp(28), 0, 0)
+                  }
+
+                  val ph = (resources.displayMetrics.heightPixels * 0.40f).toInt()
+                  val pw = (ph * 9f / 19.5f).toInt()
+                  preview = PreviewView(this, s)
+                  val plp = LinearLayout.LayoutParams(pw, ph).apply {
+                      gravity = Gravity.CENTER_HORIZONTAL
+                      topMargin = dp(8)
+                      bottomMargin = dp(8)
+                  }
+                  root.addView(preview, plp)
+
+                  val scroll = ScrollView(this)
+                  val col = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(16), dp(4), dp(16), dp(16))
+                  }
+                  scroll.addView(col)
+                  root.addView(scroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
+
+                  // ---- Background ----
+                  label(col, "Background")
+                  gradientRow(col)
+                  val pick = Button(this).apply {
+                      text = "Choose a photo"
+                      setOnClickListener {
+                          val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                              addCategory(Intent.CATEGORY_OPENABLE)
+                              type = "image/*"
+                          }
+                          startActivityForResult(i, 1)
+                      }
+                  }
+                  col.addView(pick, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(10) })
+                  slider(col, "Blur", 0, 100, { s.blur }, { s.blur = it })
+                  slider(col, "Darken", 0, 80, { s.dim }, { s.dim = it })
+                  toggle(col, "Depth-style parallax (photo shifts when you swipe pages)", { s.parallax }, { s.parallax = it })
+
+                  // ---- Clock ----
+                  label(col, "Clock")
+                  toggle(col, "Show clock", { s.showClock }, { s.showClock = it })
+                  toggle(col, "Show date", { s.showDate }, { s.showDate = it })
+                  toggle(col, "24-hour time", { s.h24 }, { s.h24 = it })
+                  toggle(col, "Soft shadow", { s.shadow }, { s.shadow = it })
+                  fontChips(col)
+                  colorRow(col)
+                  slider(col, "Size", 12, 40, { s.sizePct }, { s.sizePct = it })
+                  slider(col, "Position", 4, 60, { s.yPct }, { s.yPct = it })
+                  slider(col, "Opacity", 30, 100, { s.opacity }, { s.opacity = it })
+
+                  val apply = Button(this).apply {
+                      text = "Set as wallpaper"
+                      setTextColor(white)
+                      setBackgroundColor(0xFF5B3FD8.toInt())
+                      setOnClickListener { applyWallpaper() }
+                  }
+                  root.addView(apply, LinearLayout.LayoutParams(MATCH, WRAP).apply {
+                      setMargins(dp(16), dp(8), dp(16), dp(16))
+                  })
+
+                  setContentView(root)
+              }
+
+              private fun applyWallpaper() {
+                  s.save(prefs)
+                  try {
+                      val i = Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER)
+                      i.putExtra(
+                          WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT,
+                          ComponentName(this, WallService::class.java)
+                      )
+                      startActivity(i)
+                  } catch (e: Exception) {
+                      try {
+                          startActivity(Intent(WallpaperManager.ACTION_LIVE_WALLPAPER_CHOOSER))
+                      } catch (e2: Exception) {
+                          Toast.makeText(this, "Open Wallpaper settings and pick Lock Studio", Toast.LENGTH_LONG).show()
+                      }
+                  }
+              }
+
+              // ---------- UI helpers ----------
+
+              private fun label(col: LinearLayout, t: String) {
+                  col.addView(TextView(this).apply {
+                      text = t
+                      setTextColor(white)
+                      textSize = 17f
+                      typeface = Typeface.DEFAULT_BOLD
+                      setPadding(0, dp(20), 0, dp(6))
+                  })
+              }
+
+              private fun slider(
+                  col: LinearLayout, name: String, lo: Int, hi: Int,
+                  get: () -> Int, set: (Int) -> Unit
+              ) {
+                  val tv = TextView(this).apply {
+                      setTextColor(0xFFCCCCCC.toInt())
+                      textSize = 13f
+                      setPadding(0, dp(10), 0, 0)
+                  }
+                  tv.text = name + ": " + get()
+                  val sb = SeekBar(this)
+                  sb.max = hi - lo
+                  sb.progress = get() - lo
+                  sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(bar: SeekBar?, p: Int, fromUser: Boolean) {
+                          if (fromUser) {
+                              set(p + lo)
+                              tv.text = name + ": " + (p + lo)
+                              preview.invalidate()
+                          }
+                      }
+
+                      override fun onStartTrackingTouch(bar: SeekBar?) {}
+                      override fun onStopTrackingTouch(bar: SeekBar?) {
+                          commit()
+                      }
+                  })
+                  col.addView(tv)
+                  col.addView(sb)
+              }
+
+              private fun toggle(col: LinearLayout, name: String, get: () -> Boolean, set: (Boolean) -> Unit) {
+                  val sw = Switch(this)
+                  sw.text = name
+                  sw.setTextColor(white)
+                  sw.isChecked = get()
+                  sw.setPadding(0, dp(8), 0, dp(8))
+                  sw.setOnCheckedChangeListener { _, v ->
+                      set(v)
+                      commit()
+                  }
+                  col.addView(sw)
+              }
+
+              private fun gradientRow(col: LinearLayout) {
+                  val hs = HorizontalScrollView(this)
+                  hs.isHorizontalScrollBarEnabled = false
+                  val row = LinearLayout(this)
+                  for (i in Settings.GRADS.indices) {
+                      val g = Settings.GRADS[i]
+                      val v = View(this)
+                      val d = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(g[0], g[1]))
+                      d.shape = GradientDrawable.OVAL
+                      v.background = d
+                      v.setOnClickListener {
+                          s.useImage = false
+                          s.grad = i
+                          commit()
+                      }
+                      val lp = LinearLayout.LayoutParams(dp(46), dp(46))
+                      lp.rightMargin = dp(10)
+                      row.addView(v, lp)
+                  }
+                  hs.addView(row)
+                  col.addView(hs)
+              }
+
+              private fun colorRow(col: LinearLayout) {
+                  val hs = HorizontalScrollView(this)
+                  hs.isHorizontalScrollBarEnabled = false
+                  val row = LinearLayout(this)
+                  row.setPadding(0, dp(10), 0, 0)
+                  for (cc in Settings.COLORS) {
+                      val v = View(this)
+                      val d = GradientDrawable()
+                      d.shape = GradientDrawable.OVAL
+                      d.setColor(cc)
+                      d.setStroke(dp(2), 0x66FFFFFF)
+                      v.background = d
+                      v.setOnClickListener {
+                          s.color = cc
+                          commit()
+                      }
+                      val lp = LinearLayout.LayoutParams(dp(38), dp(38))
+                      lp.rightMargin = dp(10)
+                      row.addView(v, lp)
+                  }
+                  hs.addView(row)
+                  col.addView(hs)
+              }
+
+              private fun fontChips(col: LinearLayout) {
+                  val hs = HorizontalScrollView(this)
+                  hs.isHorizontalScrollBarEnabled = false
+                  hs.setPadding(0, dp(6), 0, 0)
+                  val row = LinearLayout(this)
+                  val chips = ArrayList<TextView>()
+                  fun refresh() {
+                      for (i in chips.indices) {
+                          chips[i].setBackgroundColor(if (i == s.font) 0xFF5B3FD8.toInt() else 0xFF26262E.toInt())
+                      }
+                  }
+                  for (i in Settings.FONT_NAMES.indices) {
+                      val t = TextView(this)
+                      t.text = Settings.FONT_NAMES[i]
+                      t.setTextColor(white)
+                      t.textSize = 15f
+                      t.typeface = Typeface.create(Settings.FONT_FAMILIES[i], Typeface.NORMAL)
+                      t.setPadding(dp(14), dp(8), dp(14), dp(8))
+                      t.setOnClickListener {
+                          s.font = i
+                          refresh()
+                          commit()
+                      }
+                      chips.add(t)
+                      val lp = LinearLayout.LayoutParams(WRAP, WRAP)
+                      lp.rightMargin = dp(8)
+                      row.addView(t, lp)
+                  }
+                  refresh()
+                  hs.addView(row)
+                  col.addView(hs)
+              }
+
+              // ---------- Photo import ----------
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  val uri = data?.data
+                  if (requestCode == 1 && resultCode == RESULT_OK && uri != null) importImage(uri)
+              }
+
+              private fun importImage(uri: Uri) {
+                  thread {
+                      try {
+                          val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                          contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                          var sample = 1
+                          val longest = maxOf(bounds.outWidth, bounds.outHeight)
+                          while (longest / sample > 3200) sample *= 2
+                          val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                          val bmp = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+                          if (bmp == null) {
+                              runOnUiThread { Toast.makeText(this, "Couldn't load that image", Toast.LENGTH_SHORT).show() }
+                              return@thread
+                          }
+                          var rot = 0
+                          try {
+                              contentResolver.openInputStream(uri)?.use { st ->
+                                  val ex = ExifInterface(st)
+                                  rot = when (ex.getAttributeInt(ExifInterface.TAG_ORIENTATION, 1)) {
+                                      6 -> 90
+                                      3 -> 180
+                                      8 -> 270
+                                      else -> 0
+                                  }
+                              }
+                          } catch (e: Exception) {
+                          }
+                          val out: Bitmap = if (rot != 0) {
+                              val m = Matrix()
+                              m.postRotate(rot.toFloat())
+                              Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                          } else bmp
+                          FileOutputStream(File(filesDir, "bg.jpg")).use { out.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+                          runOnUiThread {
+                              s.useImage = true
+                              s.imgVer = System.currentTimeMillis()
+                              commit()
+                          }
+                      } catch (e: Exception) {
+                          runOnUiThread { Toast.makeText(this, "Couldn't load that image", Toast.LENGTH_SHORT).show() }
+                      }
+                  }
+              }
+          }
+
+          /** Live preview that uses the exact same renderer as the wallpaper. */
+          class PreviewView(ctx: Context, private val settings: Settings) : View(ctx) {
+              private val renderer = WallRenderer()
+              private var bg: Bitmap? = null
+              private var key = ""
+              private var gen = 0
+
+              init {
+                  outlineProvider = object : ViewOutlineProvider() {
+                      override fun getOutline(v: View, o: Outline) {
+                          o.setRoundRect(0, 0, v.width, v.height, 28f * resources.displayMetrics.density)
+                      }
+                  }
+                  clipToOutline = true
+              }
+
+              override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+                  super.onSizeChanged(w, h, ow, oh)
+                  reloadBg()
+              }
+
+              fun reloadBg() {
+                  val w = width
+                  val h = height
+                  val k = "${settings.useImage}|${settings.blur}|${settings.parallax}|${settings.imgVer}|$w|$h"
+                  if (k == key) return
+                  key = k
+                  if (!settings.useImage || w == 0 || h == 0) {
+                      bg = null
+                      invalidate() a 
